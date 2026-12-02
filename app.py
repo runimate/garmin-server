@@ -51,6 +51,37 @@ def garmin_elev_profile(details):
         print(f"Garmin elevation parse failed: {e}")
         return None
 
+def pace_from_speed(speeds):
+    """속도(m/s) 배열 → 1km당 초 (멈춤·튀는 값은 None)."""
+    out = []
+    for v in speeds:
+        out.append(round(1000.0 / v, 1) if v and v > 0.5 else None)
+    return out
+
+
+def garmin_metric_profiles(details):
+    """가민 상세 응답에서 심박·페이스 그래프용 [[km, 값], ...] (없으면 None)."""
+    hr_p, pace_p = None, None
+    try:
+        idx = {m.get('key'): m.get('metricsIndex') for m in (details.get('metricDescriptors') or [])}
+        di, hi, si = idx.get('sumDistance'), idx.get('directHeartRate'), idx.get('directSpeed')
+        if di is None:
+            return None, None
+        dist, hr, sp = [], [], []
+        for row in details.get('activityDetailMetrics') or []:
+            m = row.get('metrics') or []
+            dist.append(m[di] if di < len(m) else None)
+            hr.append(m[hi] if hi is not None and hi < len(m) else None)
+            sp.append(m[si] if si is not None and si < len(m) else None)
+        if hi is not None:
+            hr_p = downsample_profile(dist, hr)
+        if si is not None:
+            pace_p = downsample_profile(dist, pace_from_speed(sp))
+    except Exception as e:
+        print(f"Garmin hr/pace parse failed: {e}")
+    return hr_p, pace_p
+
+
 def summit_point(lats, lngs, elevs):
     """좌표·고도 배열에서 가장 높은 지점의 [위도, 경도, 고도]를 돌려줌 (없으면 None)."""
     best = None
@@ -151,6 +182,7 @@ def garmin_login():
                 ]
                 item['polyline'] = coords if len(coords) >= 2 else None
                 item['elevProfile'] = garmin_elev_profile(details)
+                item['hrProfile'], item['paceProfile'] = garmin_metric_profiles(details)
                 item['summit'] = garmin_summit(details)
             except Exception as poly_err:
                 print(f"Garmin polyline fetch failed for activity {activity_id}: {poly_err}")
@@ -287,7 +319,7 @@ def get_strava_elevation():
         resp = requests.get(
             f"https://www.strava.com/api/v3/activities/{int(activity_id)}/streams",
             headers={"Authorization": f"Bearer {token}"},
-            params={"keys": "altitude,distance,latlng", "key_by_type": "true"},
+            params={"keys": "altitude,distance,latlng,heartrate,velocity_smooth", "key_by_type": "true"},
             timeout=15
         )
         if resp.status_code == 401:
@@ -298,7 +330,11 @@ def get_strava_elevation():
         elev = (streams.get('altitude') or {}).get('data') or []
         ll = (streams.get('latlng') or {}).get('data') or []
         summit = summit_point([p[0] for p in ll], [p[1] for p in ll], elev[:len(ll)]) if ll else None
-        return jsonify({"success": True, "elevProfile": downsample_profile(dist, elev), "summit": summit})
+        hr = (streams.get('heartrate') or {}).get('data') or []
+        vel = (streams.get('velocity_smooth') or {}).get('data') or []
+        return jsonify({"success": True, "elevProfile": downsample_profile(dist, elev), "summit": summit,
+                        "hrProfile": downsample_profile(dist, hr) if hr else None,
+                        "paceProfile": downsample_profile(dist, pace_from_speed(vel)) if vel else None})
 
     except Exception as e:
         print(f"Strava elevation Error: {str(e)}")
