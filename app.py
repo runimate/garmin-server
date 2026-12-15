@@ -585,6 +585,207 @@ def coros_import():
         print(f"COROS Error: {e}")
         return jsonify({'success': False, 'message': str(e)}), 500
 
+# ==========================================
+# [5] 연말 결산 (RUNIMATE WRAPPED) — 1년 치 기록 목록
+# 결산에는 경로·고도표가 거의 필요 없어서 기록마다 날짜·종목·거리·시간·고도·시작 위치만 보냄.
+# 비밀번호·토큰은 저장하지 않고 이 요청 안에서만 사용.
+# ==========================================
+from concurrent.futures import ThreadPoolExecutor
+
+
+def year_item(date_s, time_s, km, sec, elev, sport, start=None, max_el=None, race=False, poly=None, track=None):
+    return {
+        'd': date_s, 't': time_s, 'km': round(km, 3), 'sec': int(sec or 0), 'elev': round(elev or 0),
+        'sport': sport, 'start': start, 'maxEl': round(max_el) if max_el is not None else None,
+        'race': bool(race), 'poly': poly or None, 'track': track or None,
+    }
+
+
+def wanted_year_sport(sport):
+    s = (sport or '').lower()
+    return 'run' in s or 'hik' in s or 'trail' in s or 'mountain' in s
+
+
+def ll_ok(la, lo):
+    return la is not None and lo is not None and not (la == 0 and lo == 0)
+
+
+def year_garmin(data, year):
+    email, password = data.get('email'), data.get('password')
+    if not email or not password:
+        raise ValueError('Email and password required')
+    client = Garmin(email, password)
+    client.login()
+    acts = client.get_activities_by_date(f'{year}-01-01', f'{year}-12-31')
+    out = []
+    for a in acts or []:
+        sport = (a.get('activityType') or {}).get('typeKey', '')
+        if not wanted_year_sport(sport):
+            continue
+        st = a.get('startTimeLocal') or ''
+        if not st.startswith(str(year)):
+            continue
+        la, lo = a.get('startLatitude'), a.get('startLongitude')
+        out.append(year_item(st[:10], st[11:16], (a.get('distance') or 0) / 1000,
+                             a.get('movingDuration') or a.get('duration') or 0, a.get('elevationGain') or 0, sport,
+                             [round(la, 5), round(lo, 5)] if ll_ok(la, lo) else None, a.get('maxElevation')))
+    units = 'km'
+    try:
+        if (client.get_unit_system() or '').lower().startswith('statute'):
+            units = 'mi'
+    except Exception as e:
+        print(f"Garmin unit system failed: {e}")
+    name = ''
+    try:
+        name = client.get_full_name() or ''
+    except Exception:
+        pass
+    return {'data': out, 'units': units, 'name': name}
+
+
+def year_strava(data, year):
+    token, expires = data.get('token'), None
+    if not token:
+        code = data.get('code')
+        if not code:
+            raise ValueError('code or token required')
+        r = requests.post('https://www.strava.com/oauth/token', data={
+            'client_id': STRAVA_CLIENT_ID, 'client_secret': STRAVA_CLIENT_SECRET,
+            'code': code, 'grant_type': 'authorization_code'}, timeout=20)
+        r.raise_for_status()
+        tj = r.json()
+        token, expires = tj.get('access_token'), tj.get('expires_at')
+    headers = {'Authorization': f'Bearer {token}'}
+    after = int(datetime(year, 1, 1).timestamp()) - 14 * 3600   # 시간대 여유 (현지 날짜로 다시 거름)
+    before = int(datetime(year + 1, 1, 1).timestamp()) + 14 * 3600
+    out = []
+    for page in range(1, 9):  # 200개 × 최대 8번 = 1,600개
+        r = requests.get('https://www.strava.com/api/v3/athlete/activities', headers=headers,
+                         params={'after': after, 'before': before, 'per_page': 200, 'page': page}, timeout=30)
+        if r.status_code == 401:
+            raise PermissionError('token expired')
+        r.raise_for_status()
+        batch = r.json() or []
+        for a in batch:
+            sport = a.get('sport_type') or a.get('type') or ''
+            if not wanted_year_sport(sport):
+                continue
+            st = a.get('start_date_local') or ''
+            if not st.startswith(str(year)):
+                continue
+            ll = a.get('start_latlng') or []
+            elev = a.get('total_elevation_gain') or 0
+            poly = (a.get('map') or {}).get('summary_polyline') or None
+            out.append(year_item(st[:10], st[11:16], (a.get('distance') or 0) / 1000, a.get('moving_time') or 0,
+                                 elev, sport, [round(ll[0], 5), round(ll[1], 5)] if len(ll) == 2 else None,
+                                 a.get('elev_high'), a.get('workout_type') == 1,
+                                 poly if elev >= 150 else None))  # 경로선은 산을 찾을 때만 필요해서 오르막이 있는 기록만
+        if len(batch) < 200:
+            break
+    units, name = 'km', ''
+    try:
+        me = requests.get('https://www.strava.com/api/v3/athlete', headers=headers, timeout=10).json()
+        if me.get('measurement_preference') == 'feet':
+            units = 'mi'
+        name = (me.get('firstname') or '').strip()
+    except Exception as e:
+        print(f"Strava athlete fetch failed: {e}")
+    res = {'data': out, 'units': units, 'name': name}
+    if expires:
+        res['token'], res['tokenExpiresAt'] = token, expires
+    return res
+
+
+def coros_track(base, token, uid, item):
+    """코로스 기록 1개의 GPX → 시작 위치, 최고 고도, 산 찾기용 간단 경로 [[위도, 경도], ...]."""
+    try:
+        info = coros_get(base, token, uid, 'activity/detail/download',
+                         {'labelId': item['_id'], 'sportType': item['_st'], 'fileType': 1}, method='POST')
+        url = info.get('fileUrl')
+        if not url:
+            return
+        pts = gpx_track(requests.get(url, timeout=20).content)
+        if len(pts) < 2:
+            return
+        item['start'] = [round(pts[0][0], 5), round(pts[0][1], 5)]
+        els = [p[2] for p in pts if p[2] is not None]
+        if els:
+            item['maxEl'] = round(max(els))
+        if item['elev'] >= 150:
+            step = max(1, len(pts) // 150)
+            item['track'] = [[round(p[0], 5), round(p[1], 5)] for p in pts[::step]]
+    except Exception as e:
+        print(f"COROS year gpx failed {item.get('_id')}: {e}")
+
+
+def year_coros(data, year):
+    email, password = data.get('email'), data.get('password')
+    if not email or not password:
+        raise ValueError('email and password required')
+    base, token, uid = coros_login(email, password)
+    out, done = [], False
+    for page in range(1, 16):  # 100개 × 최대 15쪽
+        lst = coros_get(base, token, uid, 'activity/query', {'pageNumber': page, 'size': 100})
+        rows = lst.get('dataList') or []
+        for a in rows:
+            t0 = int(a.get('startTime') or 0)
+            if not t0:
+                continue
+            local = datetime.utcfromtimestamp(t0 + int(a.get('startTimezone') or 0) * 15 * 60)
+            if local.year > year:
+                continue
+            if local.year < year:
+                done = True  # 최신순이라 이전 해가 나오면 끝
+                break
+            st = int(a.get('sportType') or 0)
+            name = COROS_SPORTS.get(st)
+            if not name:
+                continue
+            it = year_item(local.strftime('%Y-%m-%d'), local.strftime('%H:%M'), float(a.get('distance') or 0) / 1000,
+                           int(a.get('workoutTime') or a.get('totalTime') or 0), float(a.get('ascent') or 0), name)
+            it['_id'], it['_st'] = str(a.get('labelId') or ''), st
+            out.append(it)
+        if done or len(rows) < 100:
+            break
+    # 코로스 목록에는 위치가 없어서 GPX를 받아야 함 → 트레일·하이킹 전부(최대 60개) + 나머지는 최근 40개만
+    mtn = [i for i in out if 'trail' in i['sport'] or 'hik' in i['sport'] or 'mountain' in i['sport']][:60]
+    rest = [i for i in out if i not in mtn][:40]
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        list(ex.map(lambda i: coros_track(base, token, uid, i), mtn + rest))
+    for i in out:
+        i.pop('_id', None)
+        i.pop('_st', None)
+    return {'data': out, 'units': 'km', 'name': '', 'partialMap': len(out) > len(mtn) + len(rest)}
+
+
+@app.route('/api/year', methods=['POST'])
+def year_records():
+    data = request.get_json(silent=True) or {}
+    source = data.get('source')
+    try:
+        year = int(data.get('year') or datetime.now().year)
+    except Exception:
+        year = datetime.now().year
+    try:
+        if source == 'garmin':
+            res = year_garmin(data, year)
+        elif source == 'strava':
+            res = year_strava(data, year)
+        elif source == 'coros':
+            res = year_coros(data, year)
+        else:
+            return jsonify({'success': False, 'message': 'unknown source'}), 400
+        res['success'], res['year'] = True, year
+        return jsonify(res)
+    except PermissionError as e:
+        return jsonify({'success': False, 'message': str(e)}), 401
+    except ValueError as e:
+        return jsonify({'success': False, 'message': str(e)}), 400
+    except Exception as e:
+        print(f"Year {source} Error: {e}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 8080))
     app.run(host='0.0.0.0', port=port)
