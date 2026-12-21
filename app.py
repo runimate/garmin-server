@@ -522,6 +522,55 @@ def gpx_track(xml_bytes):
     return pts
 
 
+def gpx_hr_pace(xml_bytes):
+    """GPX의 시간·심박(확장 태그)으로 심박·페이스 그래프용 [[km, 값], ...]. 없으면 None."""
+    try:
+        root = ET.fromstring(xml_bytes)
+        rows = []
+        for el in root.iter():
+            if not (el.tag.endswith('trkpt') or el.tag.endswith('rtept')):
+                continue
+            t, hr = None, None
+            for ch in el.iter():
+                tag = ch.tag.split('}')[-1]
+                if tag == 'time' and ch.text:
+                    try:
+                        t = datetime.fromisoformat(ch.text.strip().replace('Z', '+00:00')).timestamp()
+                    except Exception:
+                        t = None
+                elif tag == 'hr' and ch.text:
+                    try:
+                        hr = float(ch.text)
+                    except Exception:
+                        hr = None
+            try:
+                rows.append((float(el.get('lat')), float(el.get('lon')), t, hr))
+            except Exception:
+                pass
+        if len(rows) < 10:
+            return None, None
+        dist, d = [0.0], 0.0
+        for i in range(1, len(rows)):
+            la1, lo1, la2, lo2 = map(math.radians, (rows[i - 1][0], rows[i - 1][1], rows[i][0], rows[i][1]))
+            a = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+            d += 6371000 * 2 * math.asin(min(1, math.sqrt(a)))
+            dist.append(d)
+        hrs = [r[3] for r in rows]
+        hr_p = downsample_profile(dist, hrs) if any(h for h in hrs) else None
+        pace_p = None
+        if all(r[2] is not None for r in rows):
+            sp, w = [], 5
+            for i in range(len(rows)):
+                i0, i1 = max(0, i - w), min(len(rows) - 1, i + w)
+                dt = rows[i1][2] - rows[i0][2]
+                sp.append((dist[i1] - dist[i0]) / dt if dt > 0 else None)
+            pace_p = downsample_profile(dist, pace_from_speed(sp))
+        return hr_p, pace_p
+    except Exception as e:
+        print(f"GPX hr/pace parse failed: {e}")
+        return None, None
+
+
 def track_to_extras(pts):
     """GPX 지점들 → 지도용 polyline, 고도표, 정상/시작 좌표."""
     if len(pts) < 2:
@@ -567,6 +616,7 @@ def coros_import():
                 'timeSec': sec, 'type': 'coros', 'sportType': name, 'elevGain': round(float(a.get('ascent') or 0)),
                 'activityId': str(a.get('labelId') or ''), 'corosSport': st, 'name': a.get('name') or '',
                 'polyline': None, 'elevProfile': None, 'summit': None, 'start': None,
+                'hrProfile': None, 'paceProfile': None,
             })
         # 지도·고도표용 GPX는 최근 8개만 (가민과 같은 기준)
         for item in out[:8]:
@@ -576,8 +626,10 @@ def coros_import():
                 url = info.get('fileUrl')
                 if not url:
                     continue
-                pts = gpx_track(requests.get(url, timeout=20).content)
+                raw = requests.get(url, timeout=20).content
+                pts = gpx_track(raw)
                 item['polyline'], item['elevProfile'], item['summit'], item['start'] = track_to_extras(pts)
+                item['hrProfile'], item['paceProfile'] = gpx_hr_pace(raw)  # 심박 사운드(PULSE TO BEAT)용
             except Exception as e:
                 print(f"COROS gpx failed {item['activityId']}: {e}")
         return jsonify({'success': True, 'data': out})
