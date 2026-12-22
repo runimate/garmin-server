@@ -1,6 +1,9 @@
 from flask import Flask, request, jsonify, redirect
 from flask_cors import CORS
-from garminconnect import Garmin
+from garminconnect import (Garmin, GarminConnectAuthenticationError,
+                           GarminConnectTooManyRequestsError)
+from cryptography.fernet import Fernet, InvalidToken
+import json
 import requests
 import os
 from datetime import datetime
@@ -114,19 +117,99 @@ def garmin_summit(details):
 # ==========================================
 # [1] GARMIN
 # ==========================================
+# --- 2단계 인증(2FA) ---
+# 서버에는 아무것도 저장하지 않습니다. 인증번호를 기다리는 로그인(ticket)과 로그인 유지(session)는
+# 서버만 풀 수 있게 암호화해서 브라우저에 맡기고, 정해진 시간이 지나면 못 쓰게 합니다.
+# 키는 gunicorn.conf.py에서 서버가 켜질 때마다 새로 만듭니다 (일꾼 프로세스끼리 공유).
+GARMIN_BOX = Fernet(os.environ.get('GARMIN_STATE_KEY') or Fernet.generate_key())
+GARMIN_TICKET_TTL = 10 * 60        # 인증번호 입력 제한 시간 10분
+GARMIN_SESSION_TTL = 6 * 60 * 60   # 로그인 유지 최대 6시간 (브라우저 탭을 닫으면 그 전에 사라짐)
+
+
+class GarminStep(Exception):
+    """가민 로그인이 바로 끝나지 않았을 때 화면에 알려줄 응답."""
+    def __init__(self, code, status, **extra):
+        super().__init__(code)
+        self.status = status
+        self.payload = dict(extra, success=False, code=code, message=code)
+
+
+def garmin_seal(kind, value):
+    return GARMIN_BOX.encrypt(json.dumps({'k': kind, 'v': value}).encode()).decode()
+
+
+def garmin_open(kind, sealed, ttl):
+    try:
+        d = json.loads(GARMIN_BOX.decrypt(str(sealed).encode(), ttl=ttl))
+    except InvalidToken:
+        return None
+    return d['v'] if d.get('k') == kind else None
+
+
+def garmin_session(client):
+    """2단계 인증을 통과한 로그인을 같은 탭에서 다시 쓰기 위한 암호화된 값."""
+    if not client.client.di_token:
+        return None
+    return garmin_seal('session', client.client.dumps())
+
+
+def garmin_client(data):
+    """로그인된 (client, session)을 돌려줌. session은 2단계 인증 계정일 때만 있음.
+    mfa: true를 보내지 않는 기존 화면은 예전과 똑같이 동작."""
+    email, password = data.get('email'), data.get('password')
+    if not data.get('mfa'):
+        if not email or not password:
+            raise ValueError('Email and password required')
+        client = Garmin(email, password)
+        client.login()
+        return client, None
+    try:
+        if data.get('session'):
+            tokens = garmin_open('session', data['session'], GARMIN_SESSION_TTL)
+            if not tokens:
+                raise GarminStep('session_expired', 401)
+            client = Garmin()
+            try:
+                client.login(tokens)
+            except GarminConnectAuthenticationError:
+                raise GarminStep('session_expired', 401)
+            return client, garmin_session(client)
+        if data.get('ticket'):
+            state = garmin_open('ticket', data['ticket'], GARMIN_TICKET_TTL)
+            if not state:
+                raise GarminStep('mfa_expired', 401)
+            code = ''.join(c for c in str(data.get('code') or '') if c.isalnum())
+            if not code:
+                raise GarminStep('mfa_invalid', 401)
+            client = Garmin()
+            try:
+                client.resume_login(state, code)
+            except GarminConnectAuthenticationError as e:
+                print(f"Garmin MFA failed: {e}")
+                raise GarminStep('mfa_invalid', 401)
+            return client, garmin_session(client)
+        if not email or not password:
+            raise ValueError('Email and password required')
+        client = Garmin(email, password, return_on_mfa=True)
+        try:
+            status, state = client.login()
+        except GarminConnectAuthenticationError as e:
+            print(f"Garmin login failed: {e}")
+            raise GarminStep('login_failed', 401)
+        if status == 'needs_mfa':
+            raise GarminStep('needs_mfa', 200, needsMfa=True, ticket=garmin_seal('ticket', state))
+        return client, None
+    except GarminConnectTooManyRequestsError:
+        raise GarminStep('rate_limited', 429)
+
+
 @app.route('/api/garmin', methods=['POST'])
 def garmin_login():
     data = request.json
-    email = data.get('email')
-    password = data.get('password')
     include_hike = bool(data.get('includeHike'))
 
-    if not email or not password:
-        return jsonify({'success': False, 'message': 'Email and password required'}), 400
-
     try:
-        client = Garmin(email, password)
-        client.login()
+        client, session = garmin_client(data)
         activities = client.get_activities(0, 40)
 
         formatted_data = []
@@ -195,8 +278,18 @@ def garmin_login():
             if us.startswith('statute'): units = 'mi'
         except Exception as ue:
             print(f"Garmin unit system failed: {ue}")
-        return jsonify({'success': True, 'data': formatted_data, 'units': units})
+        res = {'success': True, 'data': formatted_data, 'units': units}
+        if session:
+            res['session'] = session
+        return jsonify(res)
 
+    except GarminStep as s:
+        return jsonify(s.payload), s.status
+    except ValueError as e:
+        if str(e) == 'Email and password required':
+            return jsonify({'success': False, 'message': str(e)}), 400
+        print(f"Garmin Error: {e}")
+        return jsonify({'success': False, 'message': 'Login Failed', 'error': str(e)}), 500
     except Exception as e:
         print(f"Garmin Error: {e}")
         return jsonify({'success': False, 'message': 'Login Failed', 'error': str(e)}), 500
@@ -663,11 +756,7 @@ def ll_ok(la, lo):
 
 
 def year_garmin(data, year):
-    email, password = data.get('email'), data.get('password')
-    if not email or not password:
-        raise ValueError('Email and password required')
-    client = Garmin(email, password)
-    client.login()
+    client, session = garmin_client(data)
     acts = client.get_activities_by_date(f'{year}-01-01', f'{year}-12-31')
     out = []
     for a in acts or []:
@@ -692,7 +781,10 @@ def year_garmin(data, year):
         name = client.get_full_name() or ''
     except Exception:
         pass
-    return {'data': out, 'units': units, 'name': name}
+    res = {'data': out, 'units': units, 'name': name}
+    if session:
+        res['session'] = session
+    return res
 
 
 def year_strava(data, year):
@@ -829,6 +921,8 @@ def year_records():
             return jsonify({'success': False, 'message': 'unknown source'}), 400
         res['success'], res['year'] = True, year
         return jsonify(res)
+    except GarminStep as s:
+        return jsonify(s.payload), s.status
     except PermissionError as e:
         return jsonify({'success': False, 'message': str(e)}), 401
     except ValueError as e:

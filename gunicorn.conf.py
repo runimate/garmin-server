@@ -2,6 +2,10 @@
 # 서버는 대부분 가민·스트라바·코로스 응답을 "기다리는" 일이라,
 # 일꾼 2명 × 각 8개 스레드로 최대 16개 요청을 동시에 처리합니다.
 import os
+from cryptography.fernet import Fernet
+
+# 가민 2단계 인증 정보를 암호화하는 키. 서버가 켜질 때마다 새로 만들고, 일꾼 2명이 같은 키를 씀
+os.environ.setdefault("GARMIN_STATE_KEY", Fernet.generate_key().decode())
 
 bind = "0.0.0.0:" + os.environ.get("PORT", "8080")
 workers = 2
