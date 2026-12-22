@@ -127,7 +127,7 @@ GARMIN_SESSION_TTL = 6 * 60 * 60   # 로그인 유지 최대 6시간 (브라우�
 
 
 class GarminStep(Exception):
-    """가민 로그인이 바로 끝나지 않았을 때 화면에 알려줄 응답."""
+    """가민·코로스 로그인이 바로 끝나지 않았을 때 화면에 알려줄 응답."""
     def __init__(self, code, status, **extra):
         super().__init__(code)
         self.status = status
@@ -314,22 +314,25 @@ def get_strava_data():
         # V3.0은 기록을 고를 때 고도 데이터를 따로 받아오기 위해 토큰을 돌려받음 (서버에는 저장하지 않음)
         return_token = bool(data.get('returnToken'))
 
-        if not code:
+        access_token, token_data = data.get('token'), {}  # 이미 연결된 탭에서 다시 불러올 때는 토큰을 그대로 씀
+        reuse = bool(access_token)
+        if not code and not reuse:
             return jsonify({"success": False, "message": "Authorization code is missing"}), 400
 
         # 1. 토큰 교환
-        token_url = "https://www.strava.com/oauth/token"
-        payload = {
-            "client_id": STRAVA_CLIENT_ID,
-            "client_secret": STRAVA_CLIENT_SECRET,
-            "code": code,
-            "grant_type": "authorization_code"
-        }
+        if not reuse:
+            token_url = "https://www.strava.com/oauth/token"
+            payload = {
+                "client_id": STRAVA_CLIENT_ID,
+                "client_secret": STRAVA_CLIENT_SECRET,
+                "code": code,
+                "grant_type": "authorization_code"
+            }
 
-        response = requests.post(token_url, data=payload)
-        response.raise_for_status()
-        token_data = response.json()
-        access_token = token_data.get("access_token")
+            response = requests.post(token_url, data=payload)
+            response.raise_for_status()
+            token_data = response.json()
+            access_token = token_data.get("access_token")
 
         if not access_token:
              return jsonify({"success": False, "message": "Failed to get access token"}), 400
@@ -340,6 +343,8 @@ def get_strava_data():
         params = {"per_page": 30}
 
         act_response = requests.get(activities_url, headers=headers, params=params)
+        if reuse and act_response.status_code == 401:
+            return jsonify({"success": False, "code": "session_expired", "message": "token expired"}), 401
         act_response.raise_for_status()
         activities = act_response.json()
 
@@ -382,14 +387,15 @@ def get_strava_data():
             })
 
         # 사용자 단위 설정 (profile:read_all 권한이 있을 때 measurement_preference = 'feet' → 마일)
-        units = 'km'
+        units, name = 'km', ''
         try:
             me = requests.get("https://www.strava.com/api/v3/athlete", headers=headers, timeout=10).json()
             if me.get('measurement_preference') == 'feet': units = 'mi'
+            name = (me.get('firstname') or '').strip()
         except Exception as ue:
             print(f"Strava athlete fetch failed: {ue}")
-        result = {"success": True, "data": formatted_data, "units": units}
-        if return_token:
+        result = {"success": True, "data": formatted_data, "units": units, "name": name}
+        if return_token and not reuse:
             result["token"] = access_token
             result["tokenExpiresAt"] = token_data.get("expires_at")
         return jsonify(result)
@@ -567,20 +573,24 @@ COROS_HEADERS = {
 COROS_SPORTS = {100: 'running', 101: 'treadmill_running', 103: 'track_running', 102: 'trail_running', 104: 'hiking', 105: 'mountain_climb_hiking'}
 
 
+class CorosError(Exception):
+    """코로스가 응답은 했지만 거절한 경우 (비밀번호 틀림, 로그인 만료 등). 연결 오류와 구분용."""
+
+
 def coros_login(email, password):
     """지역 서버(미주 → 유럽) 순서로 로그인을 시도. 성공하면 (base, token, userId)."""
     body = {'account': email, 'accountType': 2, 'pwd': hashlib.md5(password.encode('utf-8')).hexdigest()}
-    last = 'login failed'
+    last, rejected = 'login failed', False
     for base in COROS_BASES:
         try:
             r = requests.post(f'{base}/account/login', json=body, headers=COROS_HEADERS, timeout=20)
             d = r.json()
             if d.get('result') == '0000' and (d.get('data') or {}).get('accessToken'):
                 return base, d['data']['accessToken'], str(d['data'].get('userId', ''))
-            last = d.get('message') or last
+            last, rejected = d.get('message') or last, True
         except Exception as e:
             last = str(e)
-    raise Exception(last)
+    raise CorosError(last) if rejected else Exception(last)
 
 
 def coros_get(base, token, uid, path, params=None, method='GET'):
@@ -591,8 +601,35 @@ def coros_get(base, token, uid, path, params=None, method='GET'):
         r = requests.get(f'{base}/{path}', params=params, headers=h, timeout=20)
     d = r.json()
     if d.get('result') != '0000':
-        raise Exception(d.get('message') or d.get('result'))
+        raise CorosError(d.get('message') or d.get('result'))
     return d.get('data') or {}
+
+
+def coros_open(data, params):
+    """로그인하고 첫 기록 목록까지 받아서 (base, token, uid, 목록, session)을 돌려줌.
+    keep: true를 보내는 화면에만 session(암호화된 로그인 유지 값)을 줌 — 서버에는 저장하지 않음."""
+    if data.get('keep') and data.get('session'):
+        saved = garmin_open('coros', data['session'], GARMIN_SESSION_TTL)
+        if not saved:
+            raise GarminStep('session_expired', 401)
+        base, token, uid = saved
+        try:
+            return base, token, uid, coros_get(base, token, uid, 'activity/query', params), data['session']
+        except CorosError as e:  # 코로스 웹에서 다시 로그인하면 이전 로그인이 풀림
+            print(f"COROS session rejected: {e}")
+            raise GarminStep('session_expired', 401)
+    email, password = data.get('email'), data.get('password')
+    if not email or not password:
+        raise ValueError('email and password required')
+    try:
+        base, token, uid = coros_login(email, password)
+    except CorosError as e:
+        if not data.get('keep'):
+            raise
+        print(f"COROS login failed: {e}")
+        raise GarminStep('login_failed', 401)
+    lst = coros_get(base, token, uid, 'activity/query', params)
+    return base, token, uid, lst, garmin_seal('coros', [base, token, uid]) if data.get('keep') else None
 
 
 def gpx_track(xml_bytes):
@@ -686,12 +723,10 @@ def track_to_extras(pts):
 def coros_import():
     try:
         data = request.get_json(silent=True) or {}
-        email, password = data.get('email'), data.get('password')
         include_hike = bool(data.get('includeHike'))
-        if not email or not password:
+        if not data.get('session') and not (data.get('email') and data.get('password')):
             return jsonify({'success': False, 'message': 'email and password required'}), 400
-        base, token, uid = coros_login(email, password)
-        lst = coros_get(base, token, uid, 'activity/query', {'pageNumber': 1, 'size': 40})
+        base, token, uid, lst, session = coros_open(data, {'pageNumber': 1, 'size': 40})
         out = []
         for a in lst.get('dataList') or []:
             st = int(a.get('sportType') or 0)
@@ -725,7 +760,12 @@ def coros_import():
                 item['hrProfile'], item['paceProfile'] = gpx_hr_pace(raw)  # 심박 사운드(PULSE TO BEAT)용
             except Exception as e:
                 print(f"COROS gpx failed {item['activityId']}: {e}")
-        return jsonify({'success': True, 'data': out})
+        res = {'success': True, 'data': out}
+        if session:
+            res['session'] = session
+        return jsonify(res)
+    except GarminStep as s:
+        return jsonify(s.payload), s.status
     except Exception as e:
         print(f"COROS Error: {e}")
         return jsonify({'success': False, 'message': str(e)}), 500
@@ -863,13 +903,10 @@ def coros_track(base, token, uid, item):
 
 
 def year_coros(data, year):
-    email, password = data.get('email'), data.get('password')
-    if not email or not password:
-        raise ValueError('email and password required')
-    base, token, uid = coros_login(email, password)
+    base, token, uid, first, session = coros_open(data, {'pageNumber': 1, 'size': 100})
     out, done = [], False
     for page in range(1, 16):  # 100개 × 최대 15쪽
-        lst = coros_get(base, token, uid, 'activity/query', {'pageNumber': page, 'size': 100})
+        lst = first if page == 1 else coros_get(base, token, uid, 'activity/query', {'pageNumber': page, 'size': 100})
         rows = lst.get('dataList') or []
         for a in rows:
             t0 = int(a.get('startTime') or 0)
@@ -899,7 +936,10 @@ def year_coros(data, year):
     for i in out:
         i.pop('_id', None)
         i.pop('_st', None)
-    return {'data': out, 'units': 'km', 'name': '', 'partialMap': len(out) > len(mtn) + len(rest)}
+    res = {'data': out, 'units': 'km', 'name': '', 'partialMap': len(out) > len(mtn) + len(rest)}
+    if session:
+        res['session'] = session
+    return res
 
 
 @app.route('/api/year', methods=['POST'])
