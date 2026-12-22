@@ -147,14 +147,14 @@ def garmin_open(kind, sealed, ttl):
 
 
 def garmin_session(client):
-    """2단계 인증을 통과한 로그인을 같은 탭에서 다시 쓰기 위한 암호화된 값."""
+    """로그인을 같은 탭에서 비밀번호 없이 다시 쓰기 위한 암호화된 값."""
     if not client.client.di_token:
         return None
     return garmin_seal('session', client.client.dumps())
 
 
 def garmin_client(data):
-    """로그인된 (client, session)을 돌려줌. session은 2단계 인증 계정일 때만 있음.
+    """로그인된 (client, session)을 돌려줌. session은 mfa: true로 부른 화면에만 있음.
     mfa: true를 보내지 않는 기존 화면은 예전과 똑같이 동작."""
     email, password = data.get('email'), data.get('password')
     if not data.get('mfa'):
@@ -198,7 +198,7 @@ def garmin_client(data):
             raise GarminStep('login_failed', 401)
         if status == 'needs_mfa':
             raise GarminStep('needs_mfa', 200, needsMfa=True, ticket=garmin_seal('ticket', state))
-        return client, None
+        return client, garmin_session(client)
     except GarminConnectTooManyRequestsError:
         raise GarminStep('rate_limited', 429)
 
