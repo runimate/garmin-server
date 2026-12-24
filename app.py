@@ -828,6 +828,7 @@ def year_garmin(data, year):
 
 
 def year_strava(data, year):
+    all_routes = bool(data.get('routes'))  # 코스 장용: 모든 기록의 경로선을 보냄
     token, expires = data.get('token'), None
     if not token:
         code = data.get('code')
@@ -863,7 +864,7 @@ def year_strava(data, year):
             out.append(year_item(st[:10], st[11:16], (a.get('distance') or 0) / 1000, a.get('moving_time') or 0,
                                  elev, sport, [round(ll[0], 5), round(ll[1], 5)] if len(ll) == 2 else None,
                                  a.get('elev_high'), a.get('workout_type') == 1,
-                                 poly if elev >= 150 else None))  # 경로선은 산을 찾을 때만 필요해서 오르막이 있는 기록만
+                                 poly if all_routes or elev >= 150 else None))  # routes가 없으면 산을 찾을 때 필요한, 오르막 있는 기록만
         if len(batch) < 200:
             break
     units, name = 'km', ''
@@ -880,7 +881,7 @@ def year_strava(data, year):
     return res
 
 
-def coros_track(base, token, uid, item):
+def coros_track(base, token, uid, item, all_routes=False):
     """코로스 기록 1개의 GPX → 시작 위치, 최고 고도, 산 찾기용 간단 경로 [[위도, 경도], ...]."""
     try:
         info = coros_get(base, token, uid, 'activity/detail/download',
@@ -895,7 +896,7 @@ def coros_track(base, token, uid, item):
         els = [p[2] for p in pts if p[2] is not None]
         if els:
             item['maxEl'] = round(max(els))
-        if item['elev'] >= 150:
+        if all_routes or item['elev'] >= 150:
             step = max(1, len(pts) // 150)
             item['track'] = [[round(p[0], 5), round(p[1], 5)] for p in pts[::step]]
     except Exception as e:
@@ -932,7 +933,7 @@ def year_coros(data, year):
     mtn = [i for i in out if 'trail' in i['sport'] or 'hik' in i['sport'] or 'mountain' in i['sport']][:60]
     rest = [i for i in out if i not in mtn][:40]
     with ThreadPoolExecutor(max_workers=6) as ex:
-        list(ex.map(lambda i: coros_track(base, token, uid, i), mtn + rest))
+        list(ex.map(lambda i: coros_track(base, token, uid, i, bool(data.get('routes'))), mtn + rest))
     for i in out:
         i.pop('_id', None)
         i.pop('_st', None)
