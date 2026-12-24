@@ -305,6 +305,12 @@ STRAVA_VERIFY_TOKEN = os.environ.get('STRAVA_VERIFY_TOKEN', 'RUNIMATE_STRAVA_VER
 # /api/strava/webhook/setup, /status 를 아무나 호출하지 못하도록 막는 관리자 키.
 STRAVA_WEBHOOK_ADMIN_KEY = os.environ.get('STRAVA_WEBHOOK_ADMIN_KEY')
 
+def strava_usage(r):
+    """스트라바 앱 한도와 사용량을 Railway 로그에 남김 (15분, 하루). 개인 정보는 남기지 않음."""
+    h = r.headers
+    print(f"Strava usage: read {h.get('X-ReadRateLimit-Usage')} / {h.get('X-ReadRateLimit-Limit')}, all {h.get('X-RateLimit-Usage')} / {h.get('X-RateLimit-Limit')}, status {r.status_code}", flush=True)
+
+
 @app.route('/api/strava', methods=['POST'])
 def get_strava_data():
     try:
@@ -329,7 +335,7 @@ def get_strava_data():
                 "grant_type": "authorization_code"
             }
 
-            response = requests.post(token_url, data=payload)
+            response = requests.post(token_url, data=payload, timeout=20)
             response.raise_for_status()
             token_data = response.json()
             access_token = token_data.get("access_token")
@@ -342,7 +348,8 @@ def get_strava_data():
         headers = {"Authorization": f"Bearer {access_token}"}
         params = {"per_page": 30}
 
-        act_response = requests.get(activities_url, headers=headers, params=params)
+        act_response = requests.get(activities_url, headers=headers, params=params, timeout=30)
+        strava_usage(act_response)
         if reuse and act_response.status_code == 401:
             return jsonify({"success": False, "code": "session_expired", "message": "token expired"}), 401
         act_response.raise_for_status()
@@ -847,6 +854,7 @@ def year_strava(data, year):
     for page in range(1, 9):  # 200개 × 최대 8번 = 1,600개
         r = requests.get('https://www.strava.com/api/v3/athlete/activities', headers=headers,
                          params={'after': after, 'before': before, 'per_page': 200, 'page': page}, timeout=30)
+        strava_usage(r)
         if r.status_code == 401:
             raise PermissionError('token expired')
         r.raise_for_status()
