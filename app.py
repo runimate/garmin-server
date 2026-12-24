@@ -11,6 +11,9 @@ from datetime import datetime
 app = Flask(__name__)
 CORS(app)
 
+import stats  # 사용량 집계 (횟수만, 개인 정보 없음)
+stats.init(app)
+
 
 # ==========================================
 # 공통 헬퍼
