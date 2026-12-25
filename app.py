@@ -1,3 +1,4 @@
+import threading
 import time
 from flask import Flask, request, jsonify, redirect
 from flask_cors import CORS
@@ -856,9 +857,31 @@ def ll_ok(la, lo):
     return la is not None and lo is not None and not (la == 0 and lo == 0)
 
 
+GARMIN_REST = '/tmp/runimate_garmin_rest'  # 가민이 거부한 시각. 일꾼 2명이 같이 보도록 파일로 둠
+garmin_track_slots = threading.BoundedSemaphore(6)  # 동시에 코스를 받는 사람 수 (일꾼마다)
+
+
+def garmin_resting():
+    try:
+        return time.time() - os.path.getmtime(GARMIN_REST) < 1800
+    except OSError:
+        return False
+
+
+def garmin_tracks_safely(client, rows):
+    """가민이 최근 30분 안에 거부했거나 지금 받는 사람이 많으면 코스 없이 기록만 보여줌. 가민을 계속 두드려 데일리까지 막히는 일을 피함."""
+    if garmin_resting() or not garmin_track_slots.acquire(blocking=False):
+        print('Garmin year tracks: skipped (resting or busy)', flush=True)
+        return
+    try:
+        garmin_year_tracks(client, rows)
+    finally:
+        garmin_track_slots.release()
+
+
 def garmin_year_tracks(client, rows, budget=40, per_month=3):
     """가민은 목록에 코스가 없어 기록마다 한 번씩 더 요청해야 함 → 달마다 긴 기록 3개씩(최대 36개)만.
-    한 번에 하나씩 받고, 시간이 다 되거나 가민이 거부하면 멈춰서 받은 만큼만 씀. (베타에서 garminRoutes를 보낼 때만)"""
+    한 번에 하나씩 받고, 시간이 다 되거나 가민이 거부하면 멈춰서 받은 만큼만 씀. (화면이 garminRoutes를 보낼 때만)"""
     months = {}
     for item, aid in rows:
         months.setdefault(item['d'][5:7], []).append((item, aid))
@@ -869,8 +892,8 @@ def garmin_year_tracks(client, rows, budget=40, per_month=3):
     picks.sort(key=lambda x: x[:2])  # 달마다 1등부터, 그 안에서는 긴 순서 → 중간에 멈춰도 가장 긴 기록과 열두 달이 먼저 채워짐
     t0, got, tried, failed, why = time.time(), 0, 0, 0, 'done'
     for _, _, item, aid in picks:
-        if time.time() - t0 > budget:
-            why = 'time'
+        if time.time() - t0 > budget or garmin_resting():
+            why = 'time or rest'
             break
         tried += 1
         try:
@@ -884,7 +907,10 @@ def garmin_year_tracks(client, rows, budget=40, per_month=3):
                 got += 1
         except Exception as e:
             failed += 1
-            if 'TooManyRequests' in type(e).__name__ or '429' in str(e) or failed >= 3:
+            limited = 'TooManyRequests' in type(e).__name__ or '429' in str(e)
+            if limited:
+                open(GARMIN_REST, 'w').close()
+            if limited or failed >= 3:
                 why = type(e).__name__
                 break
         time.sleep(0.1)
@@ -909,7 +935,7 @@ def year_garmin(data, year):
         if ll_ok(la, lo) and a.get('activityId'):
             gps.append((out[-1], a['activityId']))
     if data.get('garminRoutes') and gps:
-        garmin_year_tracks(client, gps)
+        garmin_tracks_safely(client, gps)
     units = 'km'
     try:
         if (client.get_unit_system() or '').lower().startswith('statute'):
