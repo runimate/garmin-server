@@ -13,7 +13,7 @@ CORS(app)
 
 import stats  # 사용량 집계 (횟수만, 개인 정보 없음)
 stats.init(app)
-import access  # 비밀 키 (ACCESS_KEYS가 있을 때만 잠김)
+import access  # 비밀 키 (연말 결산만)
 access.init(app)
 
 

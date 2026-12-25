@@ -1,25 +1,48 @@
-"""비밀 키 — Railway Variables의 ACCESS_KEYS에 키가 있을 때만 잠김. 비우거나 지우면 누구나 사용 (잠금 해제 스위치).
-ACCESS_KEYS 예: RUN2027,CREW0101  (쉼표로 여러 개. 하나를 지우면 그 키로 들어온 사람만 다시 막힘. 대소문자 구분 없음)
-기록을 불러오는 주소에만 적용. 스트라바 웹훅·사용량 집계는 그대로 열려 있음."""
+"""비밀 키 — 연말 결산(/api/year)만 잠금. 메인(데일리·먼쓸리)은 열려 있음.
+설정은 Railway Variables의 ACCESS_KEYS:
+  없음       → 아래 FIRST에 암호값으로 넣어 둔 첫 키로 잠김
+  RUN2027,CREW01 → 이 키들로만 열림 (쉼표로 여러 개, 대소문자 구분 없음. 첫 키는 더 이상 안 됨)
+  OFF        → 잠금 해제, 누구나 사용"""
+import hashlib
 import hmac
 import os
 import threading
 import time
+from functools import lru_cache
 from urllib.parse import unquote
 
 from flask import jsonify, request
 
-LOCKED = {'/api/garmin', '/api/strava', '/api/strava/elevation', '/api/coros', '/api/year'}
+LOCKED = {'/api/year'}
+FIRST = ('3935de2bc6c086dafcd5b67143331aa3', '120e05de5ea2dd18c70f5339a2d20c8535a1fce5ff793e5850a63e1563f6ceb6')  # 첫 키의 암호값 (salt, scrypt). 공개 저장소라 키 자체는 적지 않음
 TRIES, WINDOW = 15, 600  # 같은 곳에서 10분에 15번 틀리면 잠시 막음 (키 찍기 방지)
 _bad, _lock = {}, threading.Lock()
 
 
+def setting():
+    return (os.environ.get('ACCESS_KEYS') or '').strip()
+
+
+def locked():
+    return setting().upper() != 'OFF'
+
+
+@lru_cache(maxsize=2048)
+def is_first(got):
+    d = hashlib.scrypt(got, salt=bytes.fromhex(FIRST[0]), n=2 ** 14, r=8, p=1, dklen=32).hex()
+    return hmac.compare_digest(d, FIRST[1])
+
+
 def keys():
-    return [k.strip().upper().encode() for k in (os.environ.get('ACCESS_KEYS') or '').split(',') if k.strip()]
+    return [k.strip().upper().encode() for k in setting().split(',') if k.strip()]
 
 
 def valid(key):
-    got = str(key or '').strip().upper().encode()
+    got = str(key or '').strip().upper()[:80].encode()
+    if not got:
+        return False
+    if not setting():
+        return is_first(got)
     return any([hmac.compare_digest(k, got) for k in keys()])
 
 
@@ -44,7 +67,7 @@ def missed(ip):
 def init(app):
     @app.before_request
     def gate():
-        if request.method != 'POST' or request.path not in LOCKED or not keys():
+        if request.method != 'POST' or request.path not in LOCKED or not locked():
             return None
         if valid(unquote(request.headers.get('X-Access-Key') or '')):
             return None
@@ -54,8 +77,8 @@ def init(app):
     def access():
         """GET: 지금 잠겨 있는지. POST {key}: 키가 맞는지."""
         if request.method == 'GET':
-            return jsonify({'locked': bool(keys())})
-        if not keys():
+            return jsonify({'locked': locked()})
+        if not locked():
             return jsonify({'success': True})
         ip = who()
         if blocked(ip):
