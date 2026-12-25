@@ -598,6 +598,8 @@ COROS_HEADERS = {
 }
 # 코로스 종목 코드 → 앱에서 쓰는 종목 이름 (classify가 run/trail/hike를 구분)
 COROS_SPORTS = {100: 'running', 101: 'treadmill_running', 103: 'track_running', 102: 'trail_running', 104: 'hiking', 105: 'mountain_climb_hiking'}
+COROS_RIDES = {200: 'cycling', 201: 'indoor_cycling', 202: 'e_bike_ride', 203: 'gravel_cycling', 204: 'mountain_biking',
+               205: 'e_bike_mountain', 299: 'cycling'}  # 연말 결산에서만 사용
 
 
 class CorosError(Exception):
@@ -813,8 +815,18 @@ def year_item(date_s, time_s, km, sec, elev, sport, start=None, max_el=None, rac
     }
 
 
-def wanted_year_sport(sport):
+def is_ride(sport):
     s = (sport or '').lower()
+    return 'motor' not in s and any(k in s for k in ('ride', 'cycl', 'bik', 'bmx', 'velomobile'))
+
+
+def wanted_year_sport(sport, rides=False):
+    """rides: 화면이 자전거를 다룰 줄 알 때만 True. 산악자전거가 'mountain' 때문에 하이킹으로 섞이지 않게 먼저 거름."""
+    s = (sport or '').lower()
+    if is_ride(s):
+        return rides
+    if 'motor' in s:
+        return False
     return 'run' in s or 'hik' in s or 'trail' in s or 'mountain' in s
 
 
@@ -828,7 +840,7 @@ def year_garmin(data, year):
     out = []
     for a in acts or []:
         sport = (a.get('activityType') or {}).get('typeKey', '')
-        if not wanted_year_sport(sport):
+        if not wanted_year_sport(sport, bool(data.get('rides'))):
             continue
         st = a.get('startTimeLocal') or ''
         if not st.startswith(str(year)):
@@ -899,7 +911,7 @@ def year_strava_load(data, year, opened):
         batch = r.json() or []
         for a in batch:
             sport = a.get('sport_type') or a.get('type') or ''
-            if not wanted_year_sport(sport):
+            if not wanted_year_sport(sport, bool(data.get('rides'))):
                 continue
             st = a.get('start_date_local') or ''
             if not st.startswith(str(year)):
@@ -966,7 +978,7 @@ def year_coros(data, year):
                 done = True  # 최신순이라 이전 해가 나오면 끝
                 break
             st = int(a.get('sportType') or 0)
-            name = COROS_SPORTS.get(st)
+            name = COROS_SPORTS.get(st) or (COROS_RIDES.get(st) if data.get('rides') else None)
             if not name:
                 continue
             it = year_item(local.strftime('%Y-%m-%d'), local.strftime('%H:%M'), float(a.get('distance') or 0) / 1000,
@@ -975,9 +987,10 @@ def year_coros(data, year):
             out.append(it)
         if done or len(rows) < 100:
             break
-    # 코로스 목록에는 위치가 없어서 GPX를 받아야 함 → 트레일·하이킹 전부(최대 60개) + 나머지는 최근 40개만
-    mtn = [i for i in out if 'trail' in i['sport'] or 'hik' in i['sport'] or 'mountain' in i['sport']][:60]
-    rest = [i for i in out if i not in mtn][:40]
+    # 코로스 목록에는 위치가 없어서 GPX를 받아야 함 → 트레일·하이킹 최대 60개 + 자전거 최근 40개 + 나머지는 최근 40개만
+    ride = [i for i in out if is_ride(i['sport'])]
+    mtn = [i for i in out if i not in ride and ('trail' in i['sport'] or 'hik' in i['sport'] or 'mountain' in i['sport'])][:60]
+    rest = [i for i in out if i not in mtn and i not in ride][:40] + ride[:40]
     with ThreadPoolExecutor(max_workers=6) as ex:
         list(ex.map(lambda i: coros_track(base, token, uid, i, bool(data.get('routes'))), mtn + rest))
     for i in out:
