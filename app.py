@@ -856,10 +856,45 @@ def ll_ok(la, lo):
     return la is not None and lo is not None and not (la == 0 and lo == 0)
 
 
+def garmin_year_tracks(client, rows, budget=40, per_month=3):
+    """가민은 목록에 코스가 없어 기록마다 한 번씩 더 요청해야 함 → 달마다 긴 기록 3개씩(최대 36개)만.
+    한 번에 하나씩 받고, 시간이 다 되거나 가민이 거부하면 멈춰서 받은 만큼만 씀. (베타에서 garminRoutes를 보낼 때만)"""
+    months = {}
+    for item, aid in rows:
+        months.setdefault(item['d'][5:7], []).append((item, aid))
+    picks = []
+    for lst in months.values():
+        lst.sort(key=lambda x: -x[0]['km'])
+        picks += [(rank, -it['km'], it, aid) for rank, (it, aid) in enumerate(lst[:per_month])]
+    picks.sort(key=lambda x: x[:2])  # 달마다 1등부터, 그 안에서는 긴 순서 → 중간에 멈춰도 가장 긴 기록과 열두 달이 먼저 채워짐
+    t0, got, tried, failed, why = time.time(), 0, 0, 0, 'done'
+    for _, _, item, aid in picks:
+        if time.time() - t0 > budget:
+            why = 'time'
+            break
+        tried += 1
+        try:
+            d = client.get_activity_details(aid, maxchart=100, maxpoly=300)
+            pts = [(p.get('lat'), p.get('lon')) for p in (d.get('geoPolylineDTO') or {}).get('polyline') or []]
+            pts = [p for p in pts if ll_ok(*p)]
+            failed = 0
+            if len(pts) >= 2:
+                step = max(1, len(pts) // 150)
+                item['track'] = [[round(a, 5), round(b, 5)] for a, b in pts[::step]]
+                got += 1
+        except Exception as e:
+            failed += 1
+            if 'TooManyRequests' in type(e).__name__ or '429' in str(e) or failed >= 3:
+                why = type(e).__name__
+                break
+        time.sleep(0.1)
+    print(f"Garmin year tracks: {got}/{tried} of {len(picks)}, {time.time() - t0:.1f}s, {why}", flush=True)
+
+
 def year_garmin(data, year):
     client, session = garmin_client(data)
     acts = client.get_activities_by_date(f'{year}-01-01', f'{year}-12-31')
-    out = []
+    out, gps = [], []
     for a in acts or []:
         sport = (a.get('activityType') or {}).get('typeKey', '')
         if not wanted_year_sport(sport, bool(data.get('rides'))):
@@ -871,6 +906,10 @@ def year_garmin(data, year):
         out.append(year_item(st[:10], st[11:16], (a.get('distance') or 0) / 1000,
                              a.get('movingDuration') or a.get('duration') or 0, a.get('elevationGain') or 0, sport,
                              [round(la, 5), round(lo, 5)] if ll_ok(la, lo) else None, a.get('maxElevation')))
+        if ll_ok(la, lo) and a.get('activityId'):
+            gps.append((out[-1], a['activityId']))
+    if data.get('garminRoutes') and gps:
+        garmin_year_tracks(client, gps)
     units = 'km'
     try:
         if (client.get_unit_system() or '').lower().startswith('statute'):
