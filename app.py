@@ -1,3 +1,4 @@
+import time
 from flask import Flask, request, jsonify, redirect
 from flask_cors import CORS
 from garminconnect import (Garmin, GarminConnectAuthenticationError,
@@ -15,6 +16,8 @@ import stats  # 사용량 집계 (횟수만, 개인 정보 없음)
 stats.init(app)
 import access  # 비밀 키 (연말 결산만)
 access.init(app)
+import strava_seats as seats  # 스트라바 연결 인원·조회 한도 아끼기
+seats.start()
 
 
 # ==========================================
@@ -310,29 +313,6 @@ STRAVA_VERIFY_TOKEN = os.environ.get('STRAVA_VERIFY_TOKEN', 'RUNIMATE_STRAVA_VER
 # /api/strava/webhook/setup, /status 를 아무나 호출하지 못하도록 막는 관리자 키.
 STRAVA_WEBHOOK_ADMIN_KEY = os.environ.get('STRAVA_WEBHOOK_ADMIN_KEY')
 
-def strava_usage(r):
-    """스트라바 앱 한도와 사용량을 Railway 로그에 남김 (15분, 하루). 개인 정보는 남기지 않음."""
-    h = r.headers
-    print(f"Strava usage: read {h.get('X-ReadRateLimit-Usage')} / {h.get('X-ReadRateLimit-Limit')}, all {h.get('X-RateLimit-Usage')} / {h.get('X-RateLimit-Limit')}, status {r.status_code}", flush=True)
-
-
-def strava_release(token):
-    """스트라바 연결 끊기. 연결된 채로 두면 앱의 최대 연결 인원을 계속 차지하므로, 다 쓴 연결은 바로 돌려줌."""
-    for _ in range(2):  # 503은 다시 시도해도 되는 오류
-        try:
-            r = requests.post('https://www.strava.com/oauth/revoke', auth=(STRAVA_CLIENT_ID, STRAVA_CLIENT_SECRET),
-                              data={'token': token, 'token_type_hint': 'access_token'}, timeout=8)
-            if r.status_code == 200:
-                print('Strava released', flush=True)
-                return True
-            print(f'Strava release failed: {r.status_code}', flush=True)
-            if r.status_code != 503:
-                break
-        except Exception as e:
-            print(f'Strava release failed: {type(e).__name__}', flush=True)
-    return False
-
-
 @app.route('/api/strava', methods=['POST'])
 def get_strava_data():
     try:
@@ -342,6 +322,7 @@ def get_strava_data():
         # V3.0은 기록을 고를 때 고도 데이터를 따로 받아오기 위해 토큰을 돌려받음 (서버에는 저장하지 않음)
         return_token = bool(data.get('returnToken'))
 
+        new_token = None
         access_token, token_data = data.get('token'), {}  # 이미 연결된 탭에서 다시 불러올 때는 토큰을 그대로 씀
         reuse = bool(access_token)
         if not code and not reuse:
@@ -360,7 +341,7 @@ def get_strava_data():
             response = requests.post(token_url, data=payload, timeout=20)
             response.raise_for_status()
             token_data = response.json()
-            access_token = token_data.get("access_token")
+            access_token = new_token = token_data.get("access_token")
 
         if not access_token:
              return jsonify({"success": False, "message": "Failed to get access token"}), 400
@@ -370,8 +351,10 @@ def get_strava_data():
         headers = {"Authorization": f"Bearer {access_token}"}
         params = {"per_page": 30}
 
+        seats.check()
         act_response = requests.get(activities_url, headers=headers, params=params, timeout=30)
-        strava_usage(act_response)
+        seats.usage(act_response)
+        seats.check()
         if reuse and act_response.status_code == 401:
             return jsonify({"success": False, "code": "session_expired", "message": "token expired"}), 401
         act_response.raise_for_status()
@@ -418,20 +401,54 @@ def get_strava_data():
         # 사용자 단위 설정 (profile:read_all 권한이 있을 때 measurement_preference = 'feet' → 마일)
         units, name = 'km', ''
         try:
-            me = requests.get("https://www.strava.com/api/v3/athlete", headers=headers, timeout=10).json()
-            if me.get('measurement_preference') == 'feet': units = 'mi'
-            name = (me.get('firstname') or '').strip()
+            units, name = strava_me(headers, data, token_data)
         except Exception as ue:
             print(f"Strava athlete fetch failed: {ue}")
         result = {"success": True, "data": formatted_data, "units": units, "name": name}
         if return_token and not reuse:
+            # 고도를 가져올 수 있게 10분만 연결을 유지한 뒤 자동으로 끊음. 화면은 만료 시각을 보고 다시 연결하라고 안내
             result["token"] = access_token
-            result["tokenExpiresAt"] = token_data.get("expires_at")
+            result["tokenExpiresAt"] = int(time.time()) + seats.HOLD
+            if not seats.later((token_data.get('athlete') or {}).get('id'), access_token):
+                seats.release(access_token)
+        elif new_token:
+            seats.release(new_token)  # 토큰을 쓰지 않는 예전 화면은 바로 끊음
         return jsonify(result)
 
     except Exception as e:
         print(f"Strava Error: {str(e)}")
-        return jsonify({"success": False, "message": str(e)}), 500
+        if new_token:
+            seats.release(new_token)  # 불러오기에 실패한 연결이 자리만 차지하지 않게
+        return jsonify({"success": False, "message": str(e)}), 429 if isinstance(e, seats.StravaLimited) else 500
+
+
+def strava_me(headers, data, token_data):
+    """단위(km/마일)와 이름. 화면이 이 브라우저의 단위를 기억하고 있으면 스트라바를 한 번 덜 부름."""
+    first = ((token_data.get('athlete') or {}).get('firstname') or '').strip()
+    if data.get('units') in ('km', 'mi'):
+        return data['units'], first
+    me = requests.get('https://www.strava.com/api/v3/athlete', headers=headers, timeout=10)
+    seats.usage(me)
+    me = me.json()
+    return 'mi' if me.get('measurement_preference') == 'feet' else 'km', (me.get('firstname') or '').strip() or first
+
+
+@app.route('/api/strava/release', methods=['POST'])
+def strava_release_seat():
+    """/disconnect/ 화면: 예전에 연결한 사람이 스스로 자리를 비움. 기록은 불러오지 않음."""
+    code = (request.get_json(silent=True) or {}).get('code')
+    if not code:
+        return jsonify({'success': False, 'message': 'code required'}), 400
+    try:
+        r = requests.post('https://www.strava.com/oauth/token', data={
+            'client_id': STRAVA_CLIENT_ID, 'client_secret': STRAVA_CLIENT_SECRET,
+            'code': code, 'grant_type': 'authorization_code'}, timeout=20)
+        r.raise_for_status()
+        ok = seats.release(r.json().get('access_token'))
+        return jsonify({'success': ok}), 200 if ok else 502
+    except Exception as e:
+        print(f'Strava release seat failed: {type(e).__name__}')
+        return jsonify({'success': False, 'message': 'failed'}), 502
 
 
 @app.route('/api/strava/elevation', methods=['POST'])
@@ -444,12 +461,15 @@ def get_strava_elevation():
         if not token or not activity_id:
             return jsonify({"success": False, "message": "token and activityId required"}), 400
 
+        seats.check()
         resp = requests.get(
             f"https://www.strava.com/api/v3/activities/{int(activity_id)}/streams",
             headers={"Authorization": f"Bearer {token}"},
             params={"keys": "altitude,distance,latlng,heartrate,velocity_smooth", "key_by_type": "true"},
             timeout=15
         )
+        seats.usage(resp)
+        seats.check()
         if resp.status_code == 401:
             return jsonify({"success": False, "message": "token expired"}), 401
         resp.raise_for_status()
@@ -876,9 +896,9 @@ def year_strava(data, year):
     except Exception:
         # 방금 새로 연결했는데 불러오기에 실패하면 화면은 토큰을 받지 못하므로, 자리만 차지하지 않게 끊음
         if data.get('release') and opened.get('token'):
-            strava_release(opened['token'])
+            seats.release(opened['token'])
         raise
-    if data.get('release') and strava_release(opened.get('token') or data.get('token')):
+    if data.get('release') and seats.release(opened.get('token') or data.get('token')):
         res.pop('token', None)
         res.pop('tokenExpiresAt', None)
         res['released'] = True
@@ -899,14 +919,17 @@ def year_strava_load(data, year, opened):
         tj = r.json()
         token, expires = tj.get('access_token'), tj.get('expires_at')
         opened['token'] = token
+        opened['me'] = tj
     headers = {'Authorization': f'Bearer {token}'}
     after = int(datetime(year, 1, 1).timestamp()) - 14 * 3600   # 시간대 여유 (현지 날짜로 다시 거름)
     before = int(datetime(year + 1, 1, 1).timestamp()) + 14 * 3600
     out = []
     for page in range(1, 9):  # 200개 × 최대 8번 = 1,600개
+        seats.check()
         r = requests.get('https://www.strava.com/api/v3/athlete/activities', headers=headers,
                          params={'after': after, 'before': before, 'per_page': 200, 'page': page}, timeout=30)
-        strava_usage(r)
+        seats.usage(r)
+        seats.check()
         if r.status_code == 401:
             raise PermissionError('token expired')
         r.raise_for_status()
@@ -929,10 +952,7 @@ def year_strava_load(data, year, opened):
             break
     units, name = 'km', ''
     try:
-        me = requests.get('https://www.strava.com/api/v3/athlete', headers=headers, timeout=10).json()
-        if me.get('measurement_preference') == 'feet':
-            units = 'mi'
-        name = (me.get('firstname') or '').strip()
+        units, name = strava_me(headers, data, opened.get('me') or {})
     except Exception as e:
         print(f"Strava athlete fetch failed: {e}")
     res = {'data': out, 'units': units, 'name': name}
