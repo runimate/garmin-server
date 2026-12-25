@@ -63,7 +63,7 @@ def init(app):
     def count_load(res):
         try:
             name = LOADS.get(request.path)
-            if name and request.method == 'POST':
+            if name and request.method == 'POST' and res.status_code != 403:  # 비밀 키가 없어 막힌 요청은 세지 않음
                 if name == 'WRAPPED':
                     src = (request.get_json(silent=True) or {}).get('source')
                     name = f'WRAPPED {src}' if src in ('garmin', 'strava', 'coros') else None
