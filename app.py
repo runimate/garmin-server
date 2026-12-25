@@ -314,6 +314,23 @@ def strava_usage(r):
     print(f"Strava usage: read {h.get('X-ReadRateLimit-Usage')} / {h.get('X-ReadRateLimit-Limit')}, all {h.get('X-RateLimit-Usage')} / {h.get('X-RateLimit-Limit')}, status {r.status_code}", flush=True)
 
 
+def strava_release(token):
+    """스트라바 연결 끊기. 연결된 채로 두면 앱의 최대 연결 인원을 계속 차지하므로, 다 쓴 연결은 바로 돌려줌."""
+    for _ in range(2):  # 503은 다시 시도해도 되는 오류
+        try:
+            r = requests.post('https://www.strava.com/oauth/revoke', auth=(STRAVA_CLIENT_ID, STRAVA_CLIENT_SECRET),
+                              data={'token': token, 'token_type_hint': 'access_token'}, timeout=8)
+            if r.status_code == 200:
+                print('Strava released', flush=True)
+                return True
+            print(f'Strava release failed: {r.status_code}', flush=True)
+            if r.status_code != 503:
+                break
+        except Exception as e:
+            print(f'Strava release failed: {type(e).__name__}', flush=True)
+    return False
+
+
 @app.route('/api/strava', methods=['POST'])
 def get_strava_data():
     try:
@@ -838,6 +855,23 @@ def year_garmin(data, year):
 
 
 def year_strava(data, year):
+    """release: true를 보내는 화면이면 기록을 다 받은 뒤 스트라바 연결을 끊음."""
+    opened = {}
+    try:
+        res = year_strava_load(data, year, opened)
+    except Exception:
+        # 방금 새로 연결했는데 불러오기에 실패하면 화면은 토큰을 받지 못하므로, 자리만 차지하지 않게 끊음
+        if data.get('release') and opened.get('token'):
+            strava_release(opened['token'])
+        raise
+    if data.get('release') and strava_release(opened.get('token') or data.get('token')):
+        res.pop('token', None)
+        res.pop('tokenExpiresAt', None)
+        res['released'] = True
+    return res
+
+
+def year_strava_load(data, year, opened):
     all_routes = bool(data.get('routes'))  # 코스 장용: 모든 기록의 경로선을 보냄
     token, expires = data.get('token'), None
     if not token:
@@ -850,6 +884,7 @@ def year_strava(data, year):
         r.raise_for_status()
         tj = r.json()
         token, expires = tj.get('access_token'), tj.get('expires_at')
+        opened['token'] = token
     headers = {'Authorization': f'Bearer {token}'}
     after = int(datetime(year, 1, 1).timestamp()) - 14 * 3600   # 시간대 여유 (현지 날짜로 다시 거름)
     before = int(datetime(year + 1, 1, 1).timestamp()) + 14 * 3600
